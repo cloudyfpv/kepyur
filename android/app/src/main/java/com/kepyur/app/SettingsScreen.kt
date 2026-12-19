@@ -138,6 +138,8 @@ class SettingsScreen(ctx: Context, private val prefs: Prefs, version: String, pr
             toggle("Low latency", prefs.strips, "strips") { prefs.strips = it }))
         rowLine(row("Colour filter", cpu(), "Fewer rainbow fringes on fine detail and OSD text. Uses more CPU.",
             toggle("Colour filter", prefs.comb, "comb") { prefs.comb = it }))
+        rowLine(row("Stabilize", cpu(), "Steadies a shaking picture from a wing or ground vehicle. The picture is zoomed in slightly. Turns Low latency off while on, and uses more CPU.",
+            toggle("Stabilize", prefs.stabilize, "stabilize") { prefs.stabilize = it }))
         val modes = listOf("combine", "best")
         val seg = Segmented(context, listOf("Combine", "Best"), modes.indexOf(prefs.diversity).coerceAtLeast(0), 42f) {
             prefs.diversity = modes[it]; onChanged("diversity")

@@ -1,0 +1,80 @@
+# 云端编译桌面版 kp_live（v0.0.3，带 HDZero）
+# 电脑上收 HDZero 的正解：kp_live 直读 USB 网卡，跑 40 MS/s，不像网页被 WebUSB 限在 20 MS/s。
+#
+# 用法：把你自己的 kepyur fork 的仓库里放这个文件到 .github/workflows/desktop.yml，
+#       然后到 Actions 页面点 Run workflow。编译完从 Artifacts 下载对应系统的可执行文件。
+# 产物：
+#   kp_live-linux  — Linux x86_64 可执行（Windows 用 WSL2 跑；也可直接放 Linux 电脑）
+#   kp_live-macos  — macOS 可执行（Intel 芯片；Apple Silicon 见下方说明）
+# 注意：这是命令行工具，画面管道给 ffplay 显示，不是双击即用的图形软件。
+
+name: Build HDZero desktop receiver (v0.0.3)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            art: kp_live-linux
+          - os: macos-latest
+            art: kp_live-macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      # v0.0.3 才带 HDZero；HDZero 在 v0.1.0 被移除
+      - uses: actions/checkout@v4
+        with:
+          ref: v0.0.3
+
+      - name: Submodules
+        run: |
+          git submodule update --init third_party/libusb third_party/wifi-sdr
+          git -C third_party/wifi-sdr submodule update --init external/devourer
+
+      # Nix 提供 cmake / ninja / mipsel binutils / xxd / libusb / ffmpeg，
+      # 和开发机 pin 的同一套（shell.nix 第 7-9 行）
+      - uses: cachix/install-nix-action@v32
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
+        with:
+          use-flakehub: false
+
+      - name: Build desktop tools
+        run: nix-shell --run 'scripts/build-desktop.sh'
+
+      # 门禁：确认 kp_live 里真的编进了 HDZero 解码器（同 verify-hdzero.sh 的标志）
+      - name: Verify HDZero decoder
+        run: |
+          K=build/desktop/kp_live
+          echo "kp_live: $K ($(stat -c%s "$K" 2>/dev/null || stat -f%z "$K") bytes)"
+          HIT=0
+          for s in hdz_format hdz_decoded hdz_band hdz_auto 720p60 540p90 1080p30 HDZero; do
+            n=$(grep -a -o "$s" "$K" 2>/dev/null | wc -l | tr -d ' ')
+            printf '  %-14s %s\n' "$s" "$n"
+            [ "$n" -gt 0 ] 2>/dev/null && HIT=$((HIT+1))
+          done || true
+          echo "命中 HDZero 标志: $HIT 项"
+          if [ "$HIT" -eq 0 ]; then
+            echo "ERROR: kp_live 里没有 HDZero 解码标志！"
+            exit 1
+          fi
+          echo "PASS: 确认是带 HDZero 的桌面版"
+
+      - name: Smoke test (list options)
+        run: build/desktop/kp_live 2>&1 | head -3 || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.art }}
+          path: |
+            build/desktop/kp_live
+            build/desktop/kp_replay
+            build/desktop/hdz_replay
+            build/desktop/wsdr_usbmode
+          retention-days: 30

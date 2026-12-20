@@ -45,6 +45,13 @@ jobs:
         with:
           use-flakehub: false
 
+      # macOS 自带 bash 3.2，Nix 要求 bash 5+；把 brew 的 bash 放到 PATH 最前
+      - name: Install Bash 5 (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install bash
+          echo "$(brew --prefix bash)/bin" >> "$GITHUB_PATH"
+
       - name: Build desktop tools
         run: nix-shell --run 'scripts/build-desktop.sh'
 

@@ -36,11 +36,12 @@ jobs:
           use-flakehub: false
 
       - name: Build firmware headers
-        run: nix-shell --run '
-          cmake -S native -B build/desktop -G Ninja -DKEPYUR_RADIO=ON
-          ninja -C build/desktop wsdr_fw
-          ls -la build/desktop/wifi-sdr/fw/*.h | head
-        '
+        run: |
+          nix-shell --run '
+            cmake -S native -B build/desktop -G Ninja -DKEPYUR_RADIO=ON
+            ninja -C build/desktop wsdr_fw
+            ls -la build/desktop/wifi-sdr/fw/*.h | head
+          '
 
       - uses: actions/upload-artifact@v4
         with:

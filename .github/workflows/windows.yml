@@ -171,6 +171,17 @@ jobs:
           p = Path('third_party/wifi-sdr/src/recording.cpp')
           s = p.read_text()
           shim = '''#ifdef _WIN32
+          #include <io.h>
+          #ifndef O_CLOEXEC
+          #define O_CLOEXEC 0
+          #endif
+          #ifndef O_DIRECTORY
+          #define O_DIRECTORY 0
+          #endif
+          #define fsync _commit
+          static struct tm* gmtime_r(const time_t* t, struct tm* out) {
+            return ::gmtime_s(out, t) == 0 ? out : nullptr;
+          }
           template <class A, class B> static int sync_file_range(int, A, B, int) { return 0; }
           #define SYNC_FILE_RANGE_WRITE 0
           #define SYNC_FILE_RANGE_WAIT_BEFORE 0

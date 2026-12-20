@@ -194,7 +194,13 @@ jobs:
           s = s.replace('namespace wsdr {', shim + 'namespace wsdr {', 1)
           p.write_text(s)
 
-          print('PATCHED: wifi-sdr CMakeLists, radio.cpp, cores.cpp, recording.cpp')
+          # 5) kp_live.cpp: Windows has no SIGPIPE (stdout pipe to ffplay). Use SIGTERM instead.
+          p = Path('native/tools/kp_live.cpp')
+          s = p.read_text()
+          s = s.replace('std::signal(SIGPIPE,', 'std::signal(SIGTERM,')
+          p.write_text(s)
+
+          print('PATCHED: wifi-sdr CMakeLists, radio.cpp, cores.cpp, recording.cpp, kp_live.cpp')
           PY
 
       - name: Build kp_live.exe

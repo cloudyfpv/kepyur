@@ -52,6 +52,35 @@ jobs:
           brew install bash
           echo "$(brew --prefix bash)/bin" >> "$GITHUB_PATH"
 
+      # 上游 v0.0.3 用了 Linux 专有 syscall；macOS 上做最小兼容替换
+      - name: Patch macOS syscalls
+        if: runner.os == 'macOS'
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path('third_party/wifi-sdr/src/recording.cpp')
+          s = p.read_text()
+          shim = '''#ifdef __APPLE__
+          static int sync_file_range(int fd, off_t, off_t, int) { return ::fsync(fd); }
+          #define SYNC_FILE_RANGE_WRITE 0
+          #define SYNC_FILE_RANGE_WAIT_BEFORE 0
+          #define SYNC_FILE_RANGE_WAIT_AFTER 0
+          static int posix_fadvise(int, off_t, off_t, int) { return 0; }
+          #define POSIX_FADV_DONTNEED 0
+          #endif
+
+          '''
+          s = s.replace('namespace wsdr {', shim + 'namespace wsdr {', 1)
+          p.write_text(s)
+
+          p = Path('native/radio/radio.cpp')
+          s = p.read_text()
+          s = s.replace('const int tid = static_cast<int>(gettid());',
+                        'const int tid = static_cast<int>(getpid());', 1)
+          p.write_text(s)
+          PY
+
       - name: Build desktop tools
         run: nix-shell --run 'scripts/build-desktop.sh'
 

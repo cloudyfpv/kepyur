@@ -1,0 +1,256 @@
+# 云端编译 Windows 原生版 kp_live.exe（v0.0.3，带 HDZero）
+# 目标：出一个"解压即用"的文件夹——双击 bat 输入频率就看 HDZero 画面，不用装 WSL2。
+#
+# 难点与解法：
+#   1) wifi-sdr 的芯片流处理器是 MIPS16e2 汇编，Windows(MSYS2) 没有 mipsel 工具链。
+#      -> 先在 Linux job 编译出固件头 (*.h)，作为 artifact 传给 Windows job 复用。
+#   2) v0.0.3 用了若干 Linux 专有 syscall（gettid/setpriority/CLOCK_THREAD_CPUTIME_ID、
+#      cpu_set_t affinity、sync_file_range/posix_fadvise）。
+#      -> 编译前用 Python 注入 MinGW 兼容补丁（no-op 或等价替换）。
+#
+# 用法：把本文件放到 fork 仓库 .github/workflows/windows.yml，Actions 页 Run workflow。
+# 产物：kp_live-windows（含 kp_live.exe + 依赖 DLL + ffplay.exe + 看HDZero.bat）
+
+name: Build HDZero desktop receiver - Windows native (v0.0.3)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # ---- Job 1: Linux 上汇编 MIPS 固件，导出头文件给 Windows 复用 ----
+  firmware:
+    name: Assemble MIPS firmware headers (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v0.0.3
+          submodules: recursive
+
+      - uses: cachix/install-nix-action@v32
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
+        with:
+          use-flakehub: false
+
+      - name: Build firmware headers
+        run: nix-shell --run '
+          cmake -S native -B build/desktop -G Ninja -DKEPYUR_RADIO=ON
+          ninja -C build/desktop wsdr_fw
+          ls -la build/desktop/wifi-sdr/fw/*.h | head
+        '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kp-fw-headers
+          path: build/desktop/wifi-sdr/fw/*.h
+          retention-days: 1
+
+  # ---- Job 2: MSYS2/MinGW 编译原生 kp_live.exe ----
+  windows:
+    name: Build kp_live.exe (MinGW64)
+    needs: firmware
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Disable git autocrlf (MSYS2 line endings)
+        shell: pwsh
+        run: git config --global core.autocrlf input
+
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          suppress-deprecation-warnings: msystem-mingw64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-libusb
+            mingw-w64-ucrt-x86_64-python
+            curl
+            unzip
+
+      - uses: actions/checkout@v4
+        with:
+          ref: v0.0.3
+          submodules: recursive
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: kp-fw-headers
+          path: fw-prebuilt
+
+      - name: Patch sources for MinGW
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          # 1) wifi-sdr/CMakeLists.txt: use prebuilt firmware headers when WSDR_FW_PREBUILT is set.
+          p = Path('third_party/wifi-sdr/CMakeLists.txt')
+          s = p.read_text()
+          start = s.index('find_program(MIPS_AS')
+          end = s.index('# ---- the receive core', start)
+          new = r'''set(WSDR_FW_OUT ${CMAKE_CURRENT_BINARY_DIR}/fw)
+          file(MAKE_DIRECTORY ${WSDR_FW_OUT})
+          set(WSDR_FW_HEADERS)
+          set(_WSDR_FWS marker8822b c2hbench8822b latime8822b packbench8822b shipbench8822b stream8822b txbench8822b tx914sweep8822b txfsk8822b txlok8822b txvid8822b marker8822c c2hbench8822c latime8822c stream8822c rfrate8822c)
+          if(WSDR_FW_PREBUILT)
+            foreach(fw ${_WSDR_FWS})
+              configure_file("${WSDR_FW_PREBUILT}/${fw}.h" "${WSDR_FW_OUT}/${fw}.h" COPYONLY)
+              list(APPEND WSDR_FW_HEADERS ${WSDR_FW_OUT}/${fw}.h)
+            endforeach()
+            message(STATUS "wifi-sdr: using prebuilt firmware headers from ${WSDR_FW_PREBUILT}")
+          else()
+          find_program(MIPS_AS mipsel-linux-gnu-as REQUIRED)
+          find_program(MIPS_LD mipsel-linux-gnu-ld REQUIRED)
+          find_program(MIPS_OBJCOPY mipsel-linux-gnu-objcopy REQUIRED)
+          find_program(XXD xxd REQUIRED)
+          function(wsdr_add_fw name text_addr)
+            set(src ${CMAKE_CURRENT_SOURCE_DIR}/src/fw/${name}.S)
+            add_custom_command(
+              OUTPUT ${WSDR_FW_OUT}/${name}.h
+              COMMAND ${MIPS_AS} -EL -march=mips32r2 -mips16 -mmips16e2 ${src} -o ${WSDR_FW_OUT}/${name}.o
+              COMMAND ${MIPS_LD} -EL -Ttext=${text_addr} -e _start -o ${WSDR_FW_OUT}/${name}.elf ${WSDR_FW_OUT}/${name}.o
+              COMMAND ${MIPS_OBJCOPY} -O binary -j .text ${WSDR_FW_OUT}/${name}.elf ${WSDR_FW_OUT}/${name}.bin
+              COMMAND ${CMAKE_COMMAND} -E chdir ${WSDR_FW_OUT} ${XXD} -i ${name}.bin ${name}.h
+              DEPENDS ${src}
+              COMMENT "MIPS16e2 ${name} @ ${text_addr}")
+            set(WSDR_FW_HEADERS ${WSDR_FW_HEADERS} ${WSDR_FW_OUT}/${name}.h PARENT_SCOPE)
+          endfunction()
+          foreach(fw marker8822b c2hbench8822b latime8822b packbench8822b shipbench8822b stream8822b txbench8822b tx914sweep8822b txfsk8822b txlok8822b txvid8822b)
+            wsdr_add_fw(${fw} 0x80000230)
+          endforeach()
+          foreach(fw marker8822c c2hbench8822c latime8822c stream8822c rfrate8822c)
+            wsdr_add_fw(${fw} 0x8003003c)
+          endforeach()
+          endif()
+
+          '''
+          s = s[:start] + new + s[end:]
+          p.write_text(s)
+
+          # 2) radio.cpp: Windows shims for gettid/setpriority/CLOCK_THREAD_CPUTIME_ID/sys-resource.
+          p = Path('native/radio/radio.cpp')
+          s = p.read_text()
+          shim = '''#include "radio.h"
+
+          #ifdef _WIN32
+          #include <windows.h>
+          #include <time.h>
+          #ifndef CLOCK_THREAD_CPUTIME_ID
+          #define CLOCK_THREAD_CPUTIME_ID CLOCK_MONOTONIC
+          #endif
+          #ifndef PRIO_PROCESS
+          #define PRIO_PROCESS 0
+          #endif
+          static int gettid() { return (int)::GetCurrentThreadId(); }
+          static int setpriority(int, int, int) { return 0; }
+          #endif
+          '''
+          s = s.replace('#include "radio.h"\n', shim, 1)
+          s = s.replace('#include <sys/resource.h>', '#ifndef _WIN32\n#include <sys/resource.h>\n#endif', 1)
+          p.write_text(s)
+
+          # 3) cores.cpp: Windows has no CPU affinity -> use the same no-op branch as emscripten.
+          p = Path('native/radio/cores.cpp')
+          s = p.read_text()
+          s = s.replace('#ifndef __EMSCRIPTEN__', '#if !defined(__EMSCRIPTEN__) && !defined(_WIN32)', 1)
+          s = s.replace('#ifdef __EMSCRIPTEN__', '#if defined(__EMSCRIPTEN__) || defined(_WIN32)', 1)
+          p.write_text(s)
+
+          # 4) recording.cpp: Windows shims for Linux-only file-advice syscalls.
+          p = Path('third_party/wifi-sdr/src/recording.cpp')
+          s = p.read_text()
+          shim = '''#ifdef _WIN32
+          template <class A, class B> static int sync_file_range(int, A, B, int) { return 0; }
+          #define SYNC_FILE_RANGE_WRITE 0
+          #define SYNC_FILE_RANGE_WAIT_BEFORE 0
+          #define SYNC_FILE_RANGE_WAIT_AFTER 0
+          template <class A, class B> static int posix_fadvise(int, A, B, int) { return 0; }
+          #define POSIX_FADV_DONTNEED 0
+          #endif
+
+          '''
+          s = s.replace('namespace wsdr {', shim + 'namespace wsdr {', 1)
+          p.write_text(s)
+
+          print('PATCHED: wifi-sdr CMakeLists, radio.cpp, cores.cpp, recording.cpp')
+          PY
+
+      - name: Build kp_live.exe
+        run: |
+          FWDIR=$(cygpath -w "$(pwd)/fw-prebuilt")
+          echo "firmware headers: $FWDIR"
+          ls "$FWDIR" | head
+          cmake -S native -B build/desktop -G Ninja -DKEPYUR_RADIO=ON -DWSDR_FW_PREBUILT="$FWDIR"
+          ninja -C build/desktop kp_live wsdr_usbmode
+          ls -la build/desktop/kp_live.exe
+
+      - name: Verify HDZero decoder
+        run: |
+          K=build/desktop/kp_live.exe
+          HIT=0
+          for s in hdz_format hdz_decoded hdz_band hdz_auto 720p60 540p90 1080p30 HDZero; do
+            n=$(grep -a -o "$s" "$K" 2>/dev/null | wc -l | tr -d ' ')
+            printf '  %-14s %s\n' "$s" "$n"
+            [ "$n" -gt 0 ] 2>/dev/null && HIT=$((HIT+1))
+          done || true
+          echo "HDZero markers hit: $HIT / 8"
+          [ "$HIT" -ge 6 ] || { echo "ERROR: HDZero decoder missing"; exit 1; }
+          echo "PASS: HDZero desktop build verified"
+
+      - name: Package runnable folder
+        run: |
+          mkdir -p kp-live-windows
+          cp build/desktop/kp_live.exe build/desktop/wsdr_usbmode.exe kp-live-windows/
+          # Copy the UCRT64 runtime DLLs kp_live.exe depends on (libusb, winpthread, ...).
+          ldd build/desktop/kp_live.exe | grep -i '/ucrt64/bin/' | awk '{print $3}' | while read d; do
+            [ -f "$d" ] && cp "$d" kp-live-windows/
+          done
+          echo "=== packaged files ==="
+          ls -la kp-live-windows/
+
+      - name: Fetch ffplay.exe (video window)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg
+          $ff = Get-ChildItem -Recurse -Filter ffplay.exe ffmpeg | Select-Object -First 1
+          Copy-Item $ff.FullName kp-live-windows/
+          $dlls = Get-ChildItem -Recurse -Filter '*.dll' ($ff.DirectoryName)
+          foreach ($d in $dlls) { Copy-Item $d.FullName kp-live-windows/ -Force }
+          Get-ChildItem kp-live-windows/ffplay.exe | Select-Object Name, Length
+
+      - name: Write one-click bat
+        shell: pwsh
+        run: |
+          $bat = @'
+          @echo off
+          chcp 65001 >nul
+          cd /d "%~dp0"
+          echo ============================================
+          echo   HDZero receiver - plug in the 8812BU adapter
+          echo   (USB3 blue port), VTX must be transmitting.
+          echo ============================================
+          echo.
+          set /p FREQ=VTX frequency in MHz (Enter = 5658):
+          if "%FREQ%"=="" set FREQ=5658
+          echo.
+          echo Streaming %FREQ% MHz HDZero ... close the video window to stop.
+          kp_live.exe --watch %FREQ% --kind hdz --frames | ffplay.exe -f rawvideo -pixel_format rgb0 -video_size 960x720 -framerate 60 -fflags nobuffer -i -
+          pause
+          '@
+          Set-Content -Path kp-live-windows/watch-hdz.bat -Value $bat -Encoding UTF8
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kp_live-windows
+          path: kp-live-windows/
+          retention-days: 30

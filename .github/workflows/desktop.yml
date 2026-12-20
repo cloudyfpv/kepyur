@@ -79,6 +79,15 @@ jobs:
           s = s.replace('const int tid = static_cast<int>(gettid());',
                         'const int tid = static_cast<int>(getpid());', 1)
           p.write_text(s)
+
+          # macOS 没有 CPU affinity；走和 emscripten 一样的 no-op 分支
+          p = Path('native/radio/cores.cpp')
+          s = p.read_text()
+          s = s.replace('#ifndef __EMSCRIPTEN__',
+                        '#if !defined(__EMSCRIPTEN__) && !defined(__APPLE__)', 1)
+          s = s.replace('#ifdef __EMSCRIPTEN__',
+                        '#if defined(__EMSCRIPTEN__) || defined(__APPLE__)', 1)
+          p.write_text(s)
           PY
 
       - name: Build desktop tools

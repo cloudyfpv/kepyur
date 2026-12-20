@@ -1,0 +1,92 @@
+# HDZero 网页版云端构建 workflow
+# 用法：把你自己的 kepyur fork 的 default branch 切到含 HDZero 的 v0.0.3 代码，
+#      把本文件内容放到 .github/workflows/hdzero.yml，然后在 Actions 页面点 Run workflow。
+# 构建完会：① 部署到你的 GitHub Pages（在线地址）② 上传 wasm 等产物为 artifact 供下载。
+name: Build HDZero web (v0.0.3)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: hdzero-pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      # 关键：v0.0.3 才带 HDZero；HDZero 在 v0.1.0 被移除
+      - uses: actions/checkout@v4
+        with:
+          ref: v0.0.3
+
+      # devourer 的自身子模块是构建用不到的厂商驱动树，只拉需要的两个
+      - name: Submodules
+        run: |
+          git submodule update --init third_party/libusb third_party/wifi-sdr
+          git -C third_party/wifi-sdr submodule update --init external/devourer
+
+      - uses: cachix/install-nix-action@v32
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
+        with:
+          use-flakehub: false
+
+      - uses: actions/cache@v4
+        with:
+          path: build/web/emcache
+          key: emcache-hdz-${{ hashFiles('shell.nix', 'web/CMakeLists.txt') }}
+      - uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-hdz-${{ hashFiles('web/app/package-lock.json') }}
+
+      # web 构建 shell：emscripten / Node / cmake / mipsel binutils（不含 Android SDK）
+      - name: Build
+        run: nix-shell --arg web true --run scripts/build-web.sh
+
+      # 门禁：确认 wasm 里真的编进了 HDZero 解码器，否则失败中止
+      - name: Verify HDZero decoder
+        run: |
+          WASM=$(find build/web/site/r -name kepyur.wasm -type f | head -1)
+          echo "wasm: $WASM ($(stat -c%s "$WASM") bytes)"
+          HIT=0
+          for s in hdz_format hdz_decoded hdz_band hdz_auto 720p60 540p90 1080p30 HDZero; do
+            n=$(grep -a -o "$s" "$WASM" 2>/dev/null | wc -l)
+            n=${n//[!0-9]/}; n=${n:-0}
+            printf '  %-14s %s\n' "$s" "$n"
+            [ "$n" -gt 0 ] 2>/dev/null && HIT=$((HIT+1))
+          done || true
+          echo "命中 HDZero 标志: $HIT 项"
+          if [ "$HIT" -eq 0 ]; then
+            echo "ERROR: wasm 里没有 HDZero 解码标志，构建不是 HDZero 版！"
+            exit 1
+          fi
+          echo "PASS: 确认是带 HDZero 的构建"
+
+      # 上传 wasm/JS 为 artifact，方便下载到本地自建服务
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kepyur-hdzero-site
+          path: build/web/site
+          retention-days: 30
+
+      # 部署到你的 GitHub Pages
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/web/site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -132,6 +132,7 @@ jobs:
             wsdr_add_fw(${fw} 0x8003003c)
           endforeach()
           endif()
+          add_custom_target(wsdr_fw DEPENDS ${WSDR_FW_HEADERS})
 
           '''
           s = s[:start] + new + s[end:]
